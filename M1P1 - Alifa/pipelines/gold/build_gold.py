@@ -81,8 +81,11 @@ WITH orders AS (           -- one row per customer per day
            sum(gross_merchandise_value) AS gross, sum(net_revenue) AS net, sum(refunded_amount) AS refunds,
            count(*) FILTER (WHERE return_status <> 'NONE') AS returns,
            mode() WITHIN GROUP (ORDER BY sales_channel) AS channel,
-           bool_or(first_order_flag) AS is_new, bool_or(NOT first_order_flag) AS is_repeat
+           bool_or(first_order_flag) AS is_new
     FROM gold.order_360 GROUP BY customer_id, order_date
+),
+first_day AS (             -- repeat = the customer already bought on an earlier day
+    SELECT customer_id, min(order_date) AS first_date FROM gold.order_360 GROUP BY 1
 ),
 support AS (               -- one row per customer per day
     SELECT customer_id, (occurred_at_utc AT TIME ZONE 'UTC')::date AS metric_date, count(*) AS contacts
@@ -93,23 +96,40 @@ support AS (               -- one row per customer per day
 SELECT coalesce(o.customer_id, s.customer_id), coalesce(o.metric_date, s.metric_date),
        coalesce(o.order_count, 0), coalesce(o.units, 0), coalesce(o.gross, 0), coalesce(o.net, 0),
        coalesce(o.refunds, 0), coalesce(o.returns, 0), coalesce(s.contacts, 0), o.channel,
-       coalesce(o.is_new, false), coalesce(o.is_repeat, false), %s
+       coalesce(o.is_new, false), coalesce(o.metric_date > fd.first_date, false), %s
 FROM orders o
 FULL OUTER JOIN support s ON s.customer_id = o.customer_id AND s.metric_date = o.metric_date
+LEFT JOIN first_day fd ON fd.customer_id = o.customer_id
 """
 
 PRODUCT_DAILY = """
 INSERT INTO gold.product_daily (
     product_id, metric_date, active_category, units_sold, order_count, gross_revenue, net_revenue,
     refunded_units, available_inventory, reserved_inventory, stockout_flag, promotion_count, pipeline_run_id)
-WITH sales AS (            -- one row per product per day
-    SELECT i.product_id, o.order_date AS metric_date, sum(i.quantity) AS units,
-           count(DISTINCT i.order_id) AS orders,
-           sum(i.quantity * i.unit_price) AS gross,
-           sum(i.quantity * i.unit_price - i.item_discount_amount) AS net,
-           sum(i.quantity) FILTER (WHERE o.refunded_amount > 0) AS refunded_units
+WITH line AS (             -- one row per order item, with its share of the order's net revenue
+    SELECT i.order_id, i.product_id, o.order_date AS metric_date, i.quantity,
+           i.quantity * i.unit_price AS gross, o.net_revenue AS order_net,
+           i.quantity * i.unit_price - i.item_discount_amount AS basis,
+           sum(i.quantity * i.unit_price - i.item_discount_amount) OVER (PARTITION BY i.order_id) AS basis_total,
+           row_number() OVER (PARTITION BY i.order_id
+                              ORDER BY i.quantity * i.unit_price - i.item_discount_amount DESC, i.order_item_id) AS rk,
+           -- fully refunded = paid, and every paid cent came back
+           o.captured_payment_amount > 0 AND o.refunded_amount = o.captured_payment_amount AS full_refund
     FROM silver.order_items i JOIN gold.order_360 o ON o.order_id = i.order_id
-    GROUP BY 1, 2
+),
+alloc AS (                 -- split order net by item weight, rounded to cents
+    SELECT line.*, coalesce(round(order_net * basis / nullif(basis_total, 0), 2), 0) AS share FROM line
+),
+item AS (                  -- rounding remainder goes to the order's largest item, so items add up to the order
+    SELECT alloc.*, share + CASE WHEN rk = 1 THEN order_net - sum(share) OVER (PARTITION BY order_id) ELSE 0 END AS net
+    FROM alloc
+),
+sales AS (                 -- one row per product per day
+    SELECT product_id, metric_date, sum(quantity) AS units,
+           count(DISTINCT order_id) AS orders,
+           sum(gross) AS gross, sum(net) AS net,
+           sum(quantity) FILTER (WHERE full_refund) AS refunded_units
+    FROM item GROUP BY 1, 2
 ),
 promos AS (                -- distinct promotions on orders containing the product
     SELECT i.product_id, o.order_date AS metric_date, count(DISTINCT op.promotion_id) AS promotion_count
@@ -118,9 +138,9 @@ promos AS (                -- distinct promotions on orders containing the produ
     JOIN silver.order_promotions op ON op.order_id = i.order_id
     GROUP BY 1, 2
 ),
-stock AS (                 -- all locations summed to one row per product per day
+stock AS (                 -- all locations summed; stockout = no stock at any location
     SELECT product_id, snapshot_date AS metric_date, sum(available_quantity) AS available,
-           sum(reserved_quantity) AS reserved, bool_or(available_quantity = 0) AS stockout
+           sum(reserved_quantity) AS reserved, sum(available_quantity) = 0 AS stockout
     FROM silver.inventory_snapshots GROUP BY 1, 2
 ),
 keys AS (SELECT product_id, metric_date FROM sales UNION SELECT product_id, metric_date FROM stock)
@@ -148,11 +168,11 @@ WITH attribution AS (      -- one campaign per order, from its PURCHASE event
     WHERE event_type = 'PURCHASE' AND order_id IS NOT NULL AND campaign_id IS NOT NULL
     ORDER BY order_id, occurred_at_utc, event_id
 ),
-orders AS (                -- every order appears once; no campaign = 'UNATTRIBUTED'
-    SELECT o.order_date AS metric_date, o.sales_channel, coalesce(a.campaign_id, 'UNATTRIBUTED') AS campaign_id,
+orders AS (                -- only orders linked to a campaign; orders without one (all STORE) are left out
+    SELECT o.order_date AS metric_date, o.sales_channel, a.campaign_id,
            count(*) AS orders, count(DISTINCT o.customer_id) AS customers,
            sum(o.gross_merchandise_value) AS gross, sum(o.net_revenue) AS net, sum(o.refunded_amount) AS refunds
-    FROM gold.order_360 o LEFT JOIN attribution a ON a.order_id = o.order_id
+    FROM gold.order_360 o JOIN attribution a ON a.order_id = o.order_id
     GROUP BY 1, 2, 3
 ),
 spend AS (
@@ -197,8 +217,10 @@ WITH daily AS (
            -- resolved = delivered to the customer (our documented definition)
            count(*) FILTER (WHERE order_status IN ('FULFILLED', 'RETURNED')) AS resolved_orders,
            count(DISTINCT customer_id) AS customers,
-           count(DISTINCT customer_id) FILTER (WHERE NOT first_order_flag) AS repeat_customers
-    FROM gold.order_360 GROUP BY order_date
+           count(DISTINCT customer_id) FILTER (WHERE order_date > first_date) AS repeat_customers
+    FROM gold.order_360
+    JOIN (SELECT customer_id, min(order_date) AS first_date FROM gold.order_360 GROUP BY 1) fd USING (customer_id)
+    GROUP BY order_date
 ),
 stock AS (
     SELECT metric_date, avg(stockout_flag::int) AS stockout_rate

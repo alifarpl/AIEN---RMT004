@@ -35,10 +35,13 @@ GOLD_CHECKS = {
         a="SELECT sum(total_orders) FROM gold.executive_kpis_daily", b="SELECT count(*) FROM gold.order_360"),
     "customer_orders_match_order_360": TOTAL_MISMATCH.format(
         a="SELECT sum(order_count) FROM gold.customer_daily", b="SELECT count(*) FROM gold.order_360"),
+    # channel_campaign_daily only holds orders linked to a campaign, so compare with those orders.
     "channel_orders_match_order_360": TOTAL_MISMATCH.format(
-        a="SELECT sum(attributed_orders) FROM gold.channel_campaign_daily", b="SELECT count(*) FROM gold.order_360"),
+        a="SELECT sum(attributed_orders) FROM gold.channel_campaign_daily",
+        b="SELECT count(*) FROM gold.order_360 o WHERE EXISTS (SELECT 1 FROM silver.web_events w WHERE w.order_id = o.order_id AND w.event_type = 'PURCHASE' AND w.campaign_id IS NOT NULL)"),
     "channel_net_matches_order_360": TOTAL_MISMATCH.format(
-        a="SELECT sum(net_revenue) FROM gold.channel_campaign_daily", b="SELECT sum(net_revenue) FROM gold.order_360"),
+        a="SELECT sum(net_revenue) FROM gold.channel_campaign_daily",
+        b="SELECT sum(net_revenue) FROM gold.order_360 o WHERE EXISTS (SELECT 1 FROM silver.web_events w WHERE w.order_id = o.order_id AND w.event_type = 'PURCHASE' AND w.campaign_id IS NOT NULL)"),
     # Business rules.
     "net_revenue_formula": """SELECT count(*) FROM gold.order_360
         WHERE net_revenue <> gross_merchandise_value - discount_amount + shipping_revenue - refunded_amount""",
