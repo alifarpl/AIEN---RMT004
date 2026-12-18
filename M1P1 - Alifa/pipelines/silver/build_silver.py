@@ -29,6 +29,12 @@ UNKNOWN_ORDER = ("unknown_order", "order_id IS NOT NULL AND order_id NOT IN (SEL
 
 # Order matters: parents first, so children can be checked against them.
 TABLES: list[dict] = [
+    # Reference lists first, so the tables below can be checked against them.
+    {"table": "cities", "source": "city_reference", "key": "city_id", "order": "source_row_number",
+     "columns": {"city_id": f"upper(trim({P}->>'city_id'))", "city_name": f"{P}->>'city_name'",
+                 "country": f"upper({P}->>'country')"}},
+    {"table": "sales_channels", "source": "sales_channels", "key": "channel_id", "order": "source_row_number",
+     "columns": {"channel_id": f"upper(trim({P}->>'channel_id'))", "channel_name": f"upper(trim({P}->>'channel_name'))"}},
     {"table": "customers", "source": "customers", "key": "customer_id", "order": "source_row_number",
      "columns": {"customer_id": f"{P}->>'customer_id'", "city_id": f"{P}->>'city_id'",
                  "customer_segment": f"lower({P}->>'customer_segment')", "created_at_utc": ts("created_at_utc")}},
@@ -37,6 +43,12 @@ TABLES: list[dict] = [
                  "customer_segment": f"lower({P}->>'customer_segment')",
                  "valid_from_utc": ts("valid_from_utc"), "valid_to_utc": ts("valid_to_utc")},
      "reject": [("unknown_customer", "customer_id NOT IN (SELECT customer_id FROM silver.customers)")]},
+    {"table": "customer_addresses", "source": "customer_addresses", "key": "address_id", "order": "source_row_number",
+     "columns": {"address_id": f"{P}->>'address_id'", "customer_id": f"{P}->>'customer_id'",
+                 "city_id": f"upper(trim({P}->>'city_id'))",
+                 "valid_from_utc": ts("valid_from_utc"), "valid_to_utc": ts("valid_to_utc")},
+     "reject": [("unknown_customer", "customer_id NOT IN (SELECT customer_id FROM silver.customers)"),
+                ("unknown_city", "city_id NOT IN (SELECT city_id FROM silver.cities)")]},
     {"table": "products", "source": "products", "key": "product_id", "order": "source_row_number",
      "columns": {"product_id": f"{P}->>'product_id'", "product_name": f"{P}->>'product_name'",
                  "sku": f"{P}->>'sku'", "unit_price": f"({P}->>'unit_price')::numeric"}},

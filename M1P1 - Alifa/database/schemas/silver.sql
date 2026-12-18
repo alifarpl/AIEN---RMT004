@@ -3,6 +3,19 @@ CREATE SCHEMA IF NOT EXISTS silver;
 -- Every Silver table ends with the same lineage columns:
 --   bronze_id, source_file, source_row_number, pipeline_run_id
 
+CREATE TABLE IF NOT EXISTS silver.cities (
+    city_id TEXT PRIMARY KEY, city_name TEXT, country TEXT,
+    bronze_id BIGINT NOT NULL, source_file TEXT NOT NULL, source_row_number INTEGER NOT NULL, pipeline_run_id TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS silver.sales_channels (
+    channel_id TEXT PRIMARY KEY, channel_name TEXT,
+    bronze_id BIGINT NOT NULL, source_file TEXT NOT NULL, source_row_number INTEGER NOT NULL, pipeline_run_id TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS silver.customer_addresses (
+    address_id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, city_id TEXT,
+    valid_from_utc TIMESTAMPTZ NOT NULL, valid_to_utc TIMESTAMPTZ NOT NULL,
+    bronze_id BIGINT NOT NULL, source_file TEXT NOT NULL, source_row_number INTEGER NOT NULL, pipeline_run_id TEXT NOT NULL);
+
 CREATE TABLE IF NOT EXISTS silver.customers (
     customer_id TEXT PRIMARY KEY, city_id TEXT, customer_segment TEXT, created_at_utc TIMESTAMPTZ,
     bronze_id BIGINT NOT NULL, source_file TEXT NOT NULL, source_row_number INTEGER NOT NULL, pipeline_run_id TEXT NOT NULL);
