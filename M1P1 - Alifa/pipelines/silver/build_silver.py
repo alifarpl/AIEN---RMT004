@@ -8,14 +8,45 @@ one SQL statement that:
 """
 from __future__ import annotations
 
+import re
+
 from pipelines.common import get_connection, scalar, stage
 
 P = "r.payload"  # shorthand used in the column expressions below
 
 
+def _valid(raw: str, typ: str) -> str:
+    # pg_input_is_valid (PostgreSQL 16+) tests a cast without raising, so one bad value can't stop the run.
+    check = f"pg_input_is_valid({raw}, '{typ}')"
+    return check + (f" AND {raw} !~* 'nan|inf'" if typ == "numeric" else "")
+
+
+def cast(field: str, typ: str, base: str = P) -> str:
+    """Typed value, or NULL when the text can't be converted (that row is then rejected, see build_table)."""
+    raw = f"({base}->>'{field}')"
+    return f"(CASE WHEN {_valid(raw, typ)} THEN {raw}::{typ} END)"
+
+
 def ts(field: str, base: str = P) -> str:
-    # ::timestamptz understands both 'Z' and '+07:00'; the session runs in UTC.
-    return f"({base}->>'{field}')::timestamptz"
+    # timestamptz understands both 'Z' and '+07:00'; the session runs in UTC.
+    return cast(field, "timestamptz", base)
+
+
+def num(field: str, base: str = P) -> str:
+    return cast(field, "numeric", base)
+
+
+def integer(field: str, base: str = P) -> str:
+    return cast(field, "integer", base)
+
+
+def day(field: str, base: str = P) -> str:
+    return cast(field, "date", base)
+
+
+INVALID_REASON = {"numeric": "invalid_numeric", "integer": "invalid_integer",
+                  "timestamptz": "invalid_timestamp", "date": "invalid_date"}
+CAST_RE = re.compile(r"pg_input_is_valid\((\(.+?\)), '(\w+)'\)")
 
 
 EVENT_COLUMNS = {
@@ -51,7 +82,7 @@ TABLES: list[dict] = [
                 ("unknown_city", "city_id NOT IN (SELECT city_id FROM silver.cities)")]},
     {"table": "products", "source": "products", "key": "product_id", "order": "source_row_number",
      "columns": {"product_id": f"{P}->>'product_id'", "product_name": f"{P}->>'product_name'",
-                 "sku": f"{P}->>'sku'", "unit_price": f"({P}->>'unit_price')::numeric"}},
+                 "sku": f"{P}->>'sku'", "unit_price": num("unit_price")}},
     {"table": "product_categories", "source": "product_categories", "key": "product_id, valid_from_utc", "order": "source_row_number",
      "columns": {"product_id": f"{P}->>'product_id'", "category_id": f"{P}->>'category_id'",
                  "category_name": f"lower({P}->>'category_name')",
@@ -62,36 +93,36 @@ TABLES: list[dict] = [
                  "city_id": f"{P}->>'city_id'", "location_type": f"{P}->>'location_type'"}},
     {"table": "promotions", "source": "promotions", "key": "promotion_id", "order": "source_row_number",
      "columns": {"promotion_id": f"{P}->>'promotion_id'", "promotion_code": f"{P}->>'promotion_code'",
-                 "promotion_type": f"{P}->>'promotion_type'", "discount_rate": f"({P}->>'discount_rate')::numeric",
-                 "start_date": f"({P}->>'start_date')::date", "end_date": f"({P}->>'end_date')::date"}},
+                 "promotion_type": f"{P}->>'promotion_type'", "discount_rate": num("discount_rate"),
+                 "start_date": day("start_date"), "end_date": day("end_date")}},
     {"table": "orders", "source": "orders", "key": "order_id",
      "order": "updated_at_utc DESC NULLS LAST, source_row_number",  # latest version of the order wins
      "columns": {"order_id": f"{P}->>'order_id'", "customer_id": f"{P}->>'customer_id'",
                  "ordered_at_utc": ts("ordered_at_utc"), "updated_at_utc": ts("updated_at_utc"),
                  "sales_channel": f"upper(trim({P}->>'sales_channel'))", "store_id": f"{P}->>'store_id'",
                  "status": f"upper(trim({P}->>'status'))",
-                 "shipping_revenue": f"coalesce(({P}->>'shipping_revenue')::numeric, 0)"},
+                 "shipping_revenue": f"coalesce({num('shipping_revenue')}, 0)"},
      "reject": [("unknown_customer", "customer_id NOT IN (SELECT customer_id FROM silver.customers)")]},
     {"table": "order_items", "source": "order_items", "key": "order_item_id", "order": "source_row_number",
      "columns": {"order_item_id": f"{P}->>'order_item_id'", "order_id": f"{P}->>'order_id'",
-                 "product_id": f"{P}->>'product_id'", "quantity": f"({P}->>'quantity')::int",
-                 "unit_price": f"({P}->>'unit_price')::numeric",
-                 "item_discount_amount": f"coalesce(({P}->>'item_discount_amount')::numeric, 0)"},
+                 "product_id": f"{P}->>'product_id'", "quantity": integer("quantity"),
+                 "unit_price": num("unit_price"),
+                 "item_discount_amount": f"coalesce({num('item_discount_amount')}, 0)"},
      "reject": [("non_positive_quantity", "quantity <= 0"),
                 ("unknown_product", "product_id NOT IN (SELECT product_id FROM silver.products)"),
                 ("unknown_order", "order_id NOT IN (SELECT order_id FROM silver.orders)")]},
     {"table": "order_promotions", "source": "order_promotions", "key": "order_id, promotion_id", "order": "source_row_number",
      "columns": {"order_id": f"{P}->>'order_id'", "promotion_id": f"{P}->>'promotion_id'",
-                 "discount_amount": f"({P}->>'discount_amount')::numeric"},
+                 "discount_amount": num("discount_amount")},
      "reject": [("unknown_order", "order_id NOT IN (SELECT order_id FROM silver.orders)"),
                 ("unknown_promotion", "promotion_id NOT IN (SELECT promotion_id FROM silver.promotions)")]},
     {"table": "payment_events", "source": "payment_events", "key": "event_id", "order": EVENT_ORDER,
      "columns": {**EVENT_COLUMNS, "payment_id": f"{P}->'payload'->>'payment_id'",
-                 "order_id": f"{P}->'payload'->>'order_id'", "amount": f"({P}->'payload'->>'amount')::numeric"},
+                 "order_id": f"{P}->'payload'->>'order_id'", "amount": num("amount", f"{P}->'payload'")},
      "reject": [UNKNOWN_ORDER]},
     {"table": "refund_events", "source": "refund_events", "key": "event_id", "order": EVENT_ORDER,
      "columns": {**EVENT_COLUMNS, "refund_id": f"{P}->'payload'->>'refund_id'",
-                 "order_id": f"{P}->'payload'->>'order_id'", "amount": f"({P}->'payload'->>'amount')::numeric"},
+                 "order_id": f"{P}->'payload'->>'order_id'", "amount": num("amount", f"{P}->'payload'")},
      "reject": [UNKNOWN_ORDER]},
     {"table": "return_events", "source": "return_events", "key": "event_id", "order": EVENT_ORDER,
      "columns": {**EVENT_COLUMNS, "return_id": f"{P}->'payload'->>'return_id'",
@@ -110,15 +141,15 @@ TABLES: list[dict] = [
     {"table": "inventory_snapshots", "source": "inventory_snapshots", "key": "product_id, location_id, snapshot_date",
      "order": "source_row_number",
      "columns": {"product_id": f"{P}->>'product_id'", "location_id": f"{P}->>'location_id'",
-                 "snapshot_date": f"({P}->>'snapshot_date')::date",
-                 "available_quantity": f"({P}->>'available_quantity')::int",
-                 "reserved_quantity": f"({P}->>'reserved_quantity')::int",
-                 "unit_cost": f"({P}->>'unit_cost')::numeric"},
+                 "snapshot_date": day("snapshot_date"),
+                 "available_quantity": integer("available_quantity"),
+                 "reserved_quantity": integer("reserved_quantity"),
+                 "unit_cost": num("unit_cost")},
      "reject": [("negative_quantity", "available_quantity < 0 OR reserved_quantity < 0"),
                 ("unknown_product", "product_id NOT IN (SELECT product_id FROM silver.products)")]},
     {"table": "campaign_spend", "source": "campaign_spend", "key": "spend_date, campaign_id, channel", "order": "source_row_number",
-     "columns": {"spend_date": f"({P}->>'spend_date')::date", "campaign_id": f"{P}->>'campaign_id'",
-                 "channel": f"upper({P}->>'channel')", "spend_amount": f"({P}->>'spend_amount')::numeric"},
+     "columns": {"spend_date": day("spend_date"), "campaign_id": f"{P}->>'campaign_id'",
+                 "channel": f"upper({P}->>'channel')", "spend_amount": num("spend_amount")},
      "reject": [("negative_spend", "spend_amount < 0")]},
 ]
 
@@ -128,20 +159,27 @@ def build_table(spec: dict, run_id: str) -> str:
     select_typed = ",\n        ".join(f"{expr} AS {name}" for name, expr in spec["columns"].items())
     reasons = "\n".join(f"            WHEN {cond} THEN '{reason}'" for reason, cond in spec.get("reject", []))
     col_list = ", ".join(cols)
+    # A value that is present but can't be converted rejects the row with a reason like invalid_numeric.
+    casts = dict.fromkeys(m for expr in spec["columns"].values() for m in CAST_RE.findall(expr))
+    invalid = "CASE " + " ".join(f"WHEN {raw} IS NOT NULL AND NOT ({_valid(raw, typ)}) THEN '{INVALID_REASON[typ]}'"
+                                 for raw, typ in casts) + " END" if casts else "NULL::text"
     return f"""
 WITH typed AS (
     SELECT r.bronze_id, r.source_file, r.source_row_number, r.source_record_id, r.payload,
-        {select_typed}
+        {select_typed},
+        {invalid} AS invalid_reason
     FROM bronze.raw_records r
     WHERE r.source_name = '{spec["source"]}'
 ),
 ranked AS (
-    SELECT *, ROW_NUMBER() OVER (PARTITION BY {spec["key"]} ORDER BY {spec["order"]}) AS rn
+    -- valid rows rank first, so a broken copy never pushes out a good one as a duplicate
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY {spec["key"]} ORDER BY (invalid_reason IS NOT NULL), {spec["order"]}) AS rn
     FROM typed
 ),
 classified AS (
     SELECT *,
         CASE
+            WHEN invalid_reason IS NOT NULL THEN invalid_reason
             WHEN rn > 1 THEN 'duplicate_key'
 {reasons}
         END AS reject_reason
