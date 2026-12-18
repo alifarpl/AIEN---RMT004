@@ -213,7 +213,8 @@ WITH daily AS (
            sum(gross_merchandise_value) AS gross, sum(net_revenue) AS net,
            count(*) FILTER (WHERE refunded_amount > 0) AS refunded_orders,
            count(*) FILTER (WHERE payment_status = 'CAPTURED') AS captured_orders,
-           count(*) FILTER (WHERE return_status <> 'NONE') AS returned_orders,
+           count(*) FILTER (WHERE return_status <> 'NONE'
+                 AND order_status IN ('FULFILLED', 'RETURNED')) AS returned_orders,
            -- resolved = delivered to the customer (our documented definition)
            count(*) FILTER (WHERE order_status IN ('FULFILLED', 'RETURNED')) AS resolved_orders,
            count(DISTINCT customer_id) AS customers,
